@@ -38,3 +38,8 @@ installer/*.log
 
 # Packaged build artifacts (release binaries, not source)
 dist-pkg/
+
+# --- Build artifacts, caches and local files ---
+*.pkg.tar.zst
+.env
+*.log
