@@ -360,7 +360,7 @@ body.blurred .row.reveal .media img,body.blurred .row.reveal .media video{filter
       <strong>You are on the web client.</strong>
       Browser guests are protected by the onion connection, but not by Haze's
       group encryption. The app is end-to-end encrypted —
-      <span class="b-url">haze.berkkucukk.com</span>
+      <span class="b-url">mazelinux.com.tr</span>
     </span>
     <button class="b-x" id="banner-x" title="Dismiss" aria-label="Dismiss">✕</button>
   </div>
@@ -448,7 +448,7 @@ const typingEl = $("typing"), countEl = $("count");
 const statusEl = $("status"), statusT = $("status-t");
 const replyBar = $("reply-bar"), replyWho = $("reply-who"), replyTxt = $("reply-txt");
 
-let ws = null, myNick = null, typingTimer = null, amTyping = false;
+let ws = null, myNick = null, joined = false, hostNick = null, typingTimer = null, amTyping = false;
 let replyTo = null;                  // {nick, content} while composing a reply
 const mine = new Set();              // msg_ids sent from here (echo suppression)
 const rows = new Map();              // msg_id -> {row, blobUrl, timer}
@@ -1053,8 +1053,11 @@ function handle(d) {
       // The nick the host actually gave this page ("[web]name", "_2" if
       // taken); used for "(you)" in the list and to ignore our own typing.
       if (typeof d.nick === "string" && d.nick) myNick = d.nick;
+      joined = true;
       break;
     case "userlist":
+      // The host is always first in the list it sends.
+      if (hostNick === null && d.users && d.users.length) hostNick = d.users[0];
       people.innerHTML = "";
       (d.users || []).forEach(addPerson);
       break;
@@ -1066,6 +1069,8 @@ function handle(d) {
       systemMsg(d.nick + " left");
       removePerson(d.nick);
       setTyping(d.nick, false);
+      // Whatever they were still sending will not be finished.
+      [...transfers].forEach(([id, t]) => { if (t.nick === d.nick) abortTransfer(id); });
       break;
     case "chat": {
       setTyping(d.nick, false);
@@ -1088,6 +1093,9 @@ function handle(d) {
     case "file_chunk": fileChunk(d); break;
     case "file_end":   fileEnd(d); break;
     case "panic":
+      // Only the host's panic ends the session. Some hosts pass on a guest's
+      // as well, and that must not wipe everybody else's page.
+      if (d.nick !== hostNick) { systemMsg("⚠ " + d.nick + " pressed panic and left"); break; }
       systemMsg("⚠ The host ended the session.");
       wipe();
       setStatus("SESSION ENDED", "bad");
@@ -1099,11 +1107,7 @@ function handle(d) {
       if (ws) ws.close();
       break;
     case "auth_failed":
-      app.classList.remove("on");
-      joinView.style.display = "flex";
-      $("join-err").textContent = "Wrong session password.";
-      $("join-btn").disabled = false;
-      ws = null; myNick = null;
+      backToJoin("Wrong session password.");
       break;
   }
 }
@@ -1120,6 +1124,19 @@ function wipe() {
   feed.innerHTML = "";
 }
 
+/** Show the join form again, ready for a fresh attempt. The next connection
+ *  makes a new key: with the old one still set, its "welcome" was ignored and
+ *  the page hung at KEY EXCHANGE until it was reloaded. */
+function backToJoin(why) {
+  const old = ws;
+  ws = null; trafficKey = null; myNick = null; joined = false; hostNick = null;
+  if (old) old.close();
+  app.classList.remove("on");
+  joinView.style.display = "flex";
+  $("join-err").textContent = why;
+  $("join-btn").disabled = false;
+}
+
 /* ── Join / send ─────────────────────────────────────────────────── */
 
 async function join() {
@@ -1134,15 +1151,24 @@ async function join() {
   const myPub = await crypto.subtle.exportKey("raw", kp.publicKey);
 
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(proto + "://" + location.host + "/ws");
+  // Handlers check that they still belong to the current attempt: a connection
+  // given up on closes later, and must not disturb the one that replaced it.
+  const sock = ws = new WebSocket(proto + "://" + location.host + "/ws");
 
   ws.onopen = () => {
     // Only the public key travels in the clear. The nickname and the session
     // password wait until the channel is encrypted.
+    if (ws !== sock) return;
     ws.send(JSON.stringify({type: "hello", pubkey: b64(myPub), alg: alg}));
     setStatus("KEY EXCHANGE…", "warn");
   };
-  ws.onmessage = async e => {
+  // One frame after the other: decryption is asynchronous, and a short frame
+  // could otherwise overtake a long one sent before it (a file's end its last
+  // chunk).
+  let queue = Promise.resolve();
+  ws.onmessage = e => { queue = queue.then(() => onFrame(e)).catch(() => {}); };
+  const onFrame = async e => {
+    if (ws !== sock) return;
     let d;
     try { d = JSON.parse(e.data); } catch (err) { return; }
 
@@ -1150,9 +1176,7 @@ async function join() {
       try {
         await completeHandshake(kp.privateKey, alg, d);
       } catch (err) {
-        setStatus("HANDSHAKE FAILED", "bad");
-        systemMsg("Could not establish an encrypted channel. Reload the page.");
-        ws.close();
+        backToJoin("Could not establish an encrypted channel. Try again.");
         return;
       }
       myNick = nick;
@@ -1170,16 +1194,18 @@ async function join() {
       /* forged or corrupted frame — ignore it */
     }
   };
-  ws.onclose = () => {
+  ws.onclose = () => queue.then(() => {
+    if (ws !== sock) return;
+    if (!joined) {
+      backToJoin("Could not join: the host is busy or gone. Try again in a moment.");
+      return;
+    }
     setStatus("DISCONNECTED", "bad");
     input.disabled = true; sendBtn.disabled = true; $("renew").disabled = true;
     systemMsg("Disconnected. Reload the page to rejoin.");
-  };
+  });
   ws.onerror = () => {
-    if (!myNick) {
-      $("join-err").textContent = "Connection failed. Reload the page.";
-      $("join-btn").disabled = false;
-    }
+    if (ws !== sock) return;               // "close" always follows
     setStatus("CONNECTION ERROR", "bad");
   };
 

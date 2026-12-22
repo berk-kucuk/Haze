@@ -1,7 +1,7 @@
 # Maintainer: Berk Kucuk <berkkucukk@proton.me>
 pkgname=haze
-pkgver=2.12.2
-pkgrel=3
+pkgver=2.12.3
+pkgrel=2
 pkgdesc="Anonymous encrypted P2P chat over the Tor network — for Maze Linux"
 arch=('any')
 url="https://github.com/berk-kucuk/Haze"

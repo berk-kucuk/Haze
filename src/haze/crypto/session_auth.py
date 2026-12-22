@@ -27,6 +27,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 
 VERSION = 2
 ITERATIONS = 200_000
@@ -48,6 +49,12 @@ def onion_id(address: str) -> str:
     a = a.split(":", 1)[0]
     a = a.removesuffix(".onion")
     return f"{a}.onion" if a else ""
+
+
+def valid_onion(address: str) -> str:
+    """The canonical address to dial, or "" if this is not a v3 onion address."""
+    onion = onion_id(address)
+    return onion if re.fullmatch(r"[a-z2-7]{56}\.onion", onion) else ""
 
 
 def auth_key(password: str, onion: str) -> bytes:

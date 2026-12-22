@@ -198,9 +198,16 @@ def list_sessions() -> list[dict]:
 # Save / load / delete
 # ------------------------------------------------------------------
 
+def _seal(password: str, data: dict) -> bytes:
+    nonce = os.urandom(12)
+    key = _derive_key(password, _get_or_create_salt())
+    return _MAGIC_V2 + nonce + ChaCha20Poly1305(key).encrypt(nonce, json.dumps(data).encode(), None)
+
+
 def save_session(password: str, session_name: str, messages: list, participants: list) -> None:
-    salt = _get_or_create_salt()
-    key = _derive_key(password, salt)
+    if not password:
+        raise ValueError("a saved session needs a password")
+    _get_or_create_salt()
 
     data = {
         "session_name": session_name,
@@ -208,14 +215,10 @@ def save_session(password: str, session_name: str, messages: list, participants:
         "timestamp": datetime.now().isoformat(),
         "messages": messages,
     }
-    plaintext = json.dumps(data).encode()
-    nonce = os.urandom(12)
-    ct = ChaCha20Poly1305(key).encrypt(nonce, plaintext, None)
-
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_name = "".join(c for c in session_name if c.isalnum() or c in "_- ")[:20].strip()
     filename = f"{ts}_{safe_name or 'session'}.hzv"
-    _write_private(_VAULT_DIR / filename, _MAGIC_V2 + nonce + ct)
+    _write_private(_VAULT_DIR / filename, _seal(password, data))
 
 
 def load_session(password: str, path: str) -> dict:
@@ -242,6 +245,28 @@ def load_session(password: str, path: str) -> dict:
     key = _derive_key_legacy(password, salt)
     plaintext = ChaCha20Poly1305(key).decrypt(raw[:12], raw[12:], None)
     return json.loads(plaintext.decode())
+
+
+def protect_open_sessions(password: str, only: str | None = None) -> int:
+    """Re-encrypt every session saved with an EMPTY password (or just the one
+    at the path `only`) with `password`.
+
+    Without a vault lock, older versions encrypted with "" and never said so:
+    anyone with the files could read them. Returns how many were fixed.
+    """
+    if not password:
+        return 0
+    fixed = 0
+    for s in list_sessions():
+        if only is not None and s["path"] != only:
+            continue
+        try:
+            data = load_session("", s["path"])
+        except Exception:                  # has a password already, or is damaged
+            continue
+        _write_private(Path(s["path"]), _seal(password, data))
+        fixed += 1
+    return fixed
 
 
 def delete_session(path: str) -> None:

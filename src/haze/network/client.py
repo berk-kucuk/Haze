@@ -90,8 +90,6 @@ class ChatClient:
         # All attempts failed → tell the UI instead of hanging on "connecting…".
         log.error("all %d connect attempts failed (last: %r)", _CONNECT_ATTEMPTS, last_error)
         self._on_event({"type": "disconnected"})
-        if last_error is not None:
-            return
 
     async def _attempt_connect(self) -> bool:
         """One connect + handshake attempt. Returns True on success or a terminal
@@ -103,6 +101,15 @@ class ChatClient:
             timeout=120,
         )
         reader, writer = await asyncio.open_connection(sock=sock)
+        try:
+            return await self._handshake(reader, writer)
+        except BaseException:
+            self._writer = None
+            writer.close()          # or a failed attempt stays open for good
+            raise
+
+    async def _handshake(self, reader: asyncio.StreamReader,
+                         writer: asyncio.StreamWriter) -> bool:
         self._writer = writer
 
         await proto.send_msg(writer, {
@@ -143,13 +150,18 @@ class ChatClient:
             welcome["nonce"],
             welcome["ciphertext"],
         )
+        # The host gives out a different nick when ours is taken, and stamps our
+        # messages with that one. Older hosts do not say so.
+        nick = welcome.get("nick")
+        if isinstance(nick, str) and 0 < len(nick) <= proto.MAX_NICK_CHARS:
+            self._nick = nick
         self._connected = True
         log.info("handshake complete → connected")
 
         # Signal the UI that the handshake completed. This mirrors the mobile
         # client and is what flips ChatSession.connected → True, which in turn
         # enables the keepalive ping timer.
-        self._on_event({"type": "connected"})
+        self._on_event({"type": "connected", "nick": self._nick})
 
         asyncio.create_task(self._read_loop(reader))
         self._writer_task = asyncio.create_task(self._writer_loop())
@@ -215,6 +227,8 @@ class ChatClient:
                     break
                 try:
                     await self._send(payload)
+                except proto.FrameTooLarge:
+                    continue
                 except Exception:
                     break
         except asyncio.CancelledError:

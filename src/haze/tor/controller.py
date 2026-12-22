@@ -1,11 +1,22 @@
 import os
+import re
 import shutil
+import subprocess
 import tempfile
-import random
+import threading
 
 import stem
-import stem.process
 import stem.control
+
+from ..network import ports
+
+# Seconds tor gets to bootstrap. Through a bridge it takes longer: snowflake in
+# particular has to find a volunteer proxy first.
+_DIRECT_TIMEOUT = 90.0
+_BRIDGE_TIMEOUT = 300.0
+
+_BOOTSTRAPPED = re.compile(r"Bootstrapped (\d+)%")
+_PROBLEM = re.compile(r"\[(?:warn|err)\] (.*)$")
 
 
 class TorController:
@@ -16,14 +27,16 @@ class TorController:
         self._service_id: str | None = None
         self._onion_address: str | None = None
 
-        # Random ports to avoid conflicts with any existing Tor
-        self._socks_port = random.randint(19050, 19150)
-        self._control_port = random.randint(19200, 19350)
-        self._local_port = random.randint(50000, 59999)
+        self._socks_port = 0           # chosen by start()
+        self._control_port = 0
+
+        # The host's own two servers. The sockets are bound here and handed to
+        # them as they are, see network/ports.py.
+        self.local_sock = ports.reserve()
         # HTTP port for the web interface (separate from TCP chat port)
-        self._http_port = random.randint(50000, 59999)
-        while self._http_port == self._local_port:
-            self._http_port = random.randint(50000, 59999)
+        self.http_sock = ports.reserve()
+        self._local_port = self.local_sock.getsockname()[1]
+        self._http_port = self.http_sock.getsockname()[1]
 
     @property
     def socks_port(self) -> int:
@@ -38,6 +51,10 @@ class TorController:
         return self._http_port
 
     @property
+    def service_id(self) -> str | None:
+        return self._service_id
+
+    @property
     def onion_address(self) -> str | None:
         return self._onion_address
 
@@ -46,18 +63,20 @@ class TorController:
 
         `bridge_options` is a torrc fragment from `haze.tor.bridges` selecting a
         pluggable transport (obfs4 / snowflake) or plain bridges; empty or None
-        means a direct connection. Bootstrapping through a bridge — snowflake in
-        particular, which has to find a volunteer proxy first — routinely takes
-        longer than stem's 90 s default, so the timeout is stretched whenever
-        bridges are in play.
+        means a direct connection.
         """
+        # A retry after a failure further on (the onion service, say) must not
+        # find the previous tor still running.
+        self.cleanup()
         self._data_dir = tempfile.mkdtemp(prefix="haze_tor_")
+        self._socks_port = ports.free_port()
+        self._control_port = ports.free_port()
 
         config: dict[str, str | list[str]] = {
             "SocksPort": str(self._socks_port),
             "ControlPort": str(self._control_port),
             "DataDirectory": self._data_dir,
-            "Log": "err stdout",
+            "Log": "notice stdout",
             "CookieAuthentication": "1",
             "ExitPolicy": "reject *:*",
         }
@@ -65,14 +84,10 @@ class TorController:
             config.update(bridge_options)
 
         try:
-            self._tor_process = stem.process.launch_tor_with_config(
-                config=config,
-                init_msg_handler=progress_callback,
-                timeout=300 if bridge_options else 90,
-                take_ownership=True,
-            )
+            self._launch(config, progress_callback,
+                         _BRIDGE_TIMEOUT if bridge_options else _DIRECT_TIMEOUT)
         except Exception as exc:
-            self._cleanup_data_dir()
+            self.cleanup()
             raise RuntimeError(f"Tor başlatılamadı: {exc}") from exc
 
         try:
@@ -83,6 +98,57 @@ class TorController:
         except Exception as exc:
             self.cleanup()
             raise RuntimeError(f"Tor controller bağlantısı kurulamadı: {exc}") from exc
+
+    def _launch(self, config: dict[str, str | list[str]], on_line, timeout: float) -> None:
+        """Start tor and wait until it has bootstrapped.
+
+        What stem.process.launch_tor_with_config does, except for the time
+        limit: stem's works through SIGALRM, which only the main thread has.
+        In our worker thread it refused every limit but its default — so all
+        the bridge modes failed at once — and silently ignored that one, so a
+        direct connection that got stuck was never given up.
+        """
+        torrc = "".join(
+            f"{key} {value}\n"
+            for key, values in config.items()
+            for value in ([values] if isinstance(values, str) else values))
+        proc = self._tor_process = subprocess.Popen(
+            ["tor", "-f", "-", "__OwningControllerProcess", str(os.getpid())],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace")
+
+        timed_out = threading.Event()
+
+        def give_up() -> None:
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout, give_up)
+        timer.daemon = True
+        timer.start()
+        problem = "unknown reason"
+        try:
+            try:
+                proc.stdin.write(torrc)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass                       # tor's own message follows
+            for line in proc.stdout:
+                line = line.strip()
+                if on_line:
+                    on_line(line)
+                done = _BOOTSTRAPPED.search(line)
+                if done and int(done.group(1)) >= 100:
+                    return
+                bad = _PROBLEM.search(line)
+                if bad:
+                    problem = bad.group(1)
+            if timed_out.is_set():
+                raise TimeoutError(f"no connection after {timeout:.0f} seconds ({problem})")
+            raise OSError(f"tor stopped: {problem}")
+        finally:
+            timer.cancel()
+            proc.stdout.close()
 
     def create_hidden_service(self) -> str:
         """Create ephemeral hidden service. Returns full .onion address. Blocking."""
@@ -118,6 +184,9 @@ class TorController:
                 self._controller.remove_ephemeral_hidden_service(service_id)
             except Exception:
                 pass
+        if service_id == self._service_id:
+            self._service_id = None
+            self._onion_address = None
 
     def remove_hidden_service(self) -> None:
         if self._controller and self._service_id:
@@ -125,13 +194,12 @@ class TorController:
                 self._controller.remove_ephemeral_hidden_service(self._service_id)
             except Exception:
                 pass
-            self._service_id = None
-            self._onion_address = None
+        self._service_id = None
+        self._onion_address = None
 
     def renew_circuit(self) -> None:
         """Send NEWNYM signal to rotate Tor circuits. Existing sessions stay alive."""
         if self._controller:
-            import stem
             self._controller.signal(stem.Signal.NEWNYM)
 
     def cleanup(self) -> None:

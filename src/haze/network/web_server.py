@@ -18,16 +18,18 @@ import asyncio
 import hashlib
 import hmac
 import json
+import socket
 import time
-import uuid as _uuid
 from pathlib import Path
-from typing import Callable
+from typing import Awaitable, Callable
+from urllib.parse import urlsplit
 
 from aiohttp import web, WSMsgType
 
-from ..crypto import webe2e
+from ..crypto import session_auth, webe2e
 from . import protocol as proto
-from .server import ChatServer
+from .outbox import Outbox
+from .server import ChatServer, ThrottleBusy
 from ..logging_setup import get_logger
 
 log = get_logger("web")
@@ -49,11 +51,8 @@ def _hash_password(password: str) -> str:
 _ALLOWED_NICK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
 _FILE_FRAMES = frozenset({"file_start", "file_chunk", "file_end"})
-# Concurrent uploads one browser may have open. Each costs the receiving clients
-# a reassembly buffer, so a browser must not be able to open hundreds.
-_MAX_UPLOADS_IN_FLIGHT = 4
-# base64 of one CHUNK_SIZE block, plus slack for padding/whitespace.
-_MAX_CHUNK_B64 = (proto.CHUNK_SIZE * 4) // 3 + 1024
+_MAX_WEB_CHAT_CHARS = 4000
+
 
 def _read_page() -> str:
     """Load the chat page. Read once at import; it never changes at runtime."""
@@ -96,6 +95,13 @@ _PAGE_HEADERS = {
     "Cache-Control": "no-store",
 }
 
+def _hostname(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
 #: Seconds between two circuit renewals requested from the page. Tor itself
 #: refuses NEWNYM more often than every 10 s.
 RENEW_INTERVAL = 30.0
@@ -109,9 +115,9 @@ class WebChatServer:
     - Accepts WebSocket connections on GET /ws
     - WS {"type": "renew"} → rotate Tor circuits via renew_circuit_cb (NEWNYM),
       only for a guest who has joined, and not more than once per RENEW_INTERVAL
-    - Events from TCP/host path reach web clients via broadcast_event()
-    - Messages from web clients are forwarded to ChatServer and Qt via
-      ChatServer.receive_web_chat / receive_web_typing
+    - ChatServer hands every broadcast to broadcast(), whoever it came from
+    - Events from web clients go to the host and everyone else via
+      ChatServer.receive_web
     """
 
     def __init__(
@@ -123,7 +129,12 @@ class WebChatServer:
         loop: asyncio.AbstractEventLoop,
         renew_circuit_cb: Callable[[], None] | None = None,
         session_password: str = "",
+        onion_address: str = "",
     ) -> None:
+        # The only name this server answers to. It also listens on localhost,
+        # where any page open in the host's own browser can reach it: without
+        # this check such a page could join the session.
+        self._onion = session_auth.onion_id(onion_address)
         self._host_nick = host_nick
         self._http_port = http_port
         self._chat_server = chat_server
@@ -132,29 +143,61 @@ class WebChatServer:
         self._renew_circuit_cb = renew_circuit_cb
         self._last_renew = -RENEW_INTERVAL
         self._session_password_hash = _hash_password(session_password)
-        self._ws_clients: dict[str, web.WebSocketResponse] = {}
-        # Each browser connection's own traffic key (audit H14), by nick.
-        self._ws_keys: dict[str, bytes] = {}
+        # Joined browsers: nick → what closes that connection.
+        self._ws_clients: dict[str, Callable[[], Awaitable[None]]] = {}
+        # One queue and writer per browser: one that stops reading must hold
+        # up neither the others nor the host's memory.
+        self._outboxes: dict[str, Outbox] = {}
+        self._open: set[web.WebSocketResponse] = set()   # joined or not
         self._runner: web.AppRunner | None = None
+        chat_server.web = self
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
-    async def start(self) -> None:
-        app = web.Application()
+    async def start(self, sock: socket.socket | None = None) -> None:
+        """Listen on `sock` (see ports.reserve) or on the configured port.
+        Raises OSError if that is not possible."""
+        app = web.Application(middlewares=[self._only_our_address])
         app.router.add_get("/", self._handle_index)
         app.router.add_get("/logo.png", self._handle_logo)
         app.router.add_get("/ws", self._handle_ws)
-        self._runner = web.AppRunner(app)
+        self._runner = web.AppRunner(app, shutdown_timeout=1.0)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, "127.0.0.1", self._http_port)
+        if sock is not None:
+            site: web.BaseSite = web.SockSite(self._runner, sock)
+        else:
+            site = web.TCPSite(self._runner, "127.0.0.1", self._http_port)
         await site.start()
 
     async def stop(self) -> None:
+        for outbox in self._outboxes.values():
+            outbox.close()
+        self._outboxes.clear()
+        self._ws_clients.clear()
+        if self._open:
+            # Without waiting long for the browsers' side of the goodbye.
+            await asyncio.wait([asyncio.ensure_future(ws.close(code=1001))
+                                for ws in list(self._open)], timeout=1.0)
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
+
+    @web.middleware
+    async def _only_our_address(self, request: web.Request, handler):
+        """Refuse requests that were not made for this onion address.
+
+        Host names the address the browser dialled, and Origin the page that
+        opened the WebSocket; a script can forge neither. Subdomains count as
+        ours, Tor routes them here as well.
+        """
+        host = _hostname("//" + request.headers.get("Host", ""))
+        ours = not self._onion or host == self._onion or host.endswith("." + self._onion)
+        origin = request.headers.get("Origin")
+        if not ours or (origin is not None and _hostname(origin) != host):
+            raise web.HTTPForbidden()
+        return await handler(request)
 
     # ------------------------------------------------------------------
     # HTTP handlers
@@ -210,18 +253,30 @@ class WebChatServer:
         # only frame accepted is "hello"; afterwards every frame in both
         # directions is an "encrypted" envelope.
         traffic_key: bytes | None = None
-        # file_id → running totals for this connection's in-flight uploads.
-        uploads: dict[str, dict] = {}
+        uploads: proto.UploadGate | None = None
+        outbox: Outbox | None = None
 
         async def send(payload: dict) -> None:
             await ws.send_json(webe2e.encrypt(traffic_key, payload))
 
+        async def hang_up() -> None:
+            """Ends the read loop below, which then announces the leave."""
+            try:
+                await asyncio.wait_for(ws.close(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+            if request.transport is not None:      # a peer that ignores goodbyes
+                request.transport.abort()
+
+        self._open.add(ws)
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
                     try:
                         data = json.loads(msg.data)
                     except Exception:
+                        continue
+                    if not isinstance(data, dict):
                         continue
                     mtype = data.get("type")
 
@@ -262,196 +317,96 @@ class WebChatServer:
                         if self._session_password_hash:
                             # Same brake as the native path (shared state).
                             given = str(data.get("password_hash", ""))
-                            if not await self._chat_server._pw_throttle.check(
-                                lambda: hmac.compare_digest(given, self._session_password_hash)
-                            ):
+                            try:
+                                ok = await self._chat_server._pw_throttle.check(
+                                    lambda: hmac.compare_digest(
+                                        given.encode(), self._session_password_hash.encode()))
+                            except ThrottleBusy:
+                                await ws.close()       # the page offers to try again
+                                return ws
+                            if not ok:
                                 await send({"type": "auth_failed"})
                                 await ws.close()
                                 return ws
 
+                        if ws.closed:                  # gone while the check waited
+                            return ws
+                        users = self._chat_server.roster()
                         nick = self._make_nick(data.get("nick", ""), prefix="[web]")
-                        self._ws_clients[nick] = ws
-                        self._ws_keys[nick] = traffic_key
+                        uploads = proto.UploadGate(nick)
+                        self._ws_clients[nick] = hang_up
+                        outbox = self._outboxes[nick] = Outbox(send, hang_up)
                         # Tell the page which nick it actually got ("[web]…",
                         # with a suffix if taken), so it can tell itself apart
                         # from a native user of the same name.
-                        await send({"type": "joined", "nick": nick})
+                        outbox.put({"type": "joined", "nick": nick})
+                        outbox.put(proto.make_userlist(users + [nick]))
 
-                        # Send current user list to newcomer
-                        users = (
-                            [self._host_nick]
-                            + list(self._chat_server._clients.keys())
-                            + list(self._ws_clients.keys())
-                        )
-                        await send({"type": "userlist", "users": users})
-
-                        # Notify Qt + TCP clients about the new participant
-                        join_ev = {"type": "join", "nick": nick}
+                        # Notify Qt and everyone else about the new participant
+                        join_ev = proto.make_join(nick)
                         self._qt_callback(join_ev)
-                        await self._chat_server._broadcast(join_ev)
-                        await self._broadcast_web(join_ev, exclude=nick)
+                        self._chat_server._broadcast(join_ev, exclude_nick=nick)
 
-                    elif mtype == "chat" and nick is not None:
-                        content = str(data.get("content", ""))[:4000]
-                        msg_id = str(data.get("msg_id") or _uuid.uuid4())
-                        # Reply metadata is quoted back to everyone, so it is
-                        # length-capped like the message body. The nick is only
-                        # ever displayed as text by every client.
-                        reply_nick = data.get("reply_to_nick")
-                        reply_content = data.get("reply_to_content")
-                        await self._chat_server.receive_web_chat(
-                            nick, content, msg_id,
-                            reply_to_nick=str(reply_nick)[:20] if reply_nick else None,
-                            reply_to_content=str(reply_content)[:200] if reply_content else None,
-                        )
+                    elif nick is None or outbox is None:
+                        continue
 
-                    elif mtype == "renew" and nick is not None:
-                        await send({"type": "renewed", "ok": self._renew()})
+                    elif mtype in ("chat", "typing", "edit", "delete"):
+                        # The nick is stamped here, so a browser can speak for
+                        # nobody else — exactly as for a native client.
+                        event = proto.clean_guest_event(nick, data, _MAX_WEB_CHAT_CHARS)
+                        if event is not None:
+                            self._chat_server.receive_web(event)
 
-                    elif mtype == "typing" and nick is not None:
-                        await self._chat_server.receive_web_typing(nick, bool(data.get("state")))
+                    elif mtype in _FILE_FRAMES:
+                        event = uploads.accept(data)
+                        if event is not None:
+                            self._chat_server.receive_web(event)
 
-                    elif mtype in _FILE_FRAMES and nick is not None:
-                        if not await self._handle_web_file(nick, mtype, data, uploads):
-                            continue
-
-                    elif mtype == "edit" and nick is not None:
-                        # Offered by the browser UI only on the guest's own
-                        # messages; the nick is stamped here either way, exactly
-                        # as it is for a native client's edit.
-                        msg_id = str(data.get("msg_id", ""))[:64]
-                        content = str(data.get("content", ""))[:4000]
-                        if msg_id and content:
-                            await self._chat_server.receive_web_edit(nick, msg_id, content)
-
-                    elif mtype == "delete" and nick is not None:
-                        # The browser UI only offers this on the guest's own
-                        # messages. The event is stamped with the authenticated
-                        # nick server-side, exactly as a native client's delete
-                        # is, so this grants a web guest nothing extra.
-                        msg_id = str(data.get("msg_id", ""))[:64]
-                        if msg_id:
-                            await self._chat_server.receive_web_delete(nick, msg_id)
+                    elif mtype == "renew":
+                        outbox.put({"type": "renewed", "ok": self._renew()})
 
                 elif msg.type == WSMsgType.ERROR:
                     break
 
         finally:
-            if nick and nick in self._ws_clients:
-                del self._ws_clients[nick]
-                self._ws_keys.pop(nick, None)
-                leave_ev = {"type": "leave", "nick": nick}
+            self._open.discard(ws)
+            if nick is not None and self._ws_clients.pop(nick, None) is not None:
+                self._outboxes.pop(nick).close()
+                leave_ev = proto.make_leave(nick)
                 self._qt_callback(leave_ev)
-                await self._chat_server._broadcast(leave_ev)
-                await self._broadcast_web(leave_ev)
+                self._chat_server._broadcast(leave_ev)
 
         return ws
 
     # ------------------------------------------------------------------
-    # Uploads from browser clients
+    # Called by ChatServer
     # ------------------------------------------------------------------
 
-    async def _handle_web_file(
-        self, nick: str, mtype: str, data: dict, uploads: dict[str, dict]
-    ) -> bool:
-        """Validate and relay one file frame from a browser.
+    def broadcast(self, payload: dict, exclude: str | None = None) -> None:
+        for nick, outbox in list(self._outboxes.items()):
+            if nick != exclude:
+                outbox.put(payload)
 
-        Every limit is enforced by counting what actually arrives rather than
-        trusting the sender's header — the same lesson as the receive path in
-        the desktop UI, where a declared one-chunk file could be followed by
-        unlimited chunks.
-        """
-        file_id = str(data.get("file_id", ""))[:64]
-        if not file_id:
-            return False
+    def outboxes(self) -> list[Outbox]:
+        return list(self._outboxes.values())
 
-        if mtype == "file_start":
-            if len(uploads) >= _MAX_UPLOADS_IN_FLIGHT:
-                return False
-            try:
-                total_size = int(data.get("total_size", 0))
-                total_chunks = int(data.get("total_chunks", 0))
-            except (TypeError, ValueError):
-                return False
-            if not (0 < total_chunks <= proto.MAX_FILE_CHUNKS):
-                return False
-            if not (0 < total_size <= proto.MAX_FILE_BYTES):
-                return False
-            # A filename is displayed and offered as a download by every client;
-            # strip anything that could escape a directory when saved.
-            filename = str(data.get("filename", "file"))[:120]
-            filename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip() or "file"
-            payload = proto.make_file_start(
-                nick, file_id, filename,
-                str(data.get("mime", "application/octet-stream"))[:100],
-                total_size, total_chunks,
-            )
-            uploads[file_id] = {"bytes": 0, "chunks": total_chunks, "seen": set()}
-            await self._chat_server.receive_web_file(nick, payload)
-            return True
+    def nicks(self) -> list[str]:
+        return list(self._ws_clients)
 
-        upload = uploads.get(file_id)
-        if upload is None:
-            return False
-
-        if mtype == "file_chunk":
-            try:
-                index = int(data.get("chunk_index"))
-            except (TypeError, ValueError):
-                return False
-            if index < 0 or index >= upload["chunks"] or index in upload["seen"]:
-                return False
-            chunk = data.get("data", "")
-            if not isinstance(chunk, str) or len(chunk) > _MAX_CHUNK_B64:
-                return False
-            upload["bytes"] += (len(chunk) * 3) // 4
-            if upload["bytes"] > proto.MAX_FILE_BYTES:
-                uploads.pop(file_id, None)
-                return False
-            upload["seen"].add(index)
-            await self._chat_server.receive_web_file(
-                nick, proto.make_file_chunk(nick, file_id, index, chunk)
-            )
-            return True
-
-        # file_end
-        uploads.pop(file_id, None)
-        await self._chat_server.receive_web_file(nick, proto.make_file_end(nick, file_id))
-        return True
-
-    # ------------------------------------------------------------------
-    # Broadcast helpers
-    # ------------------------------------------------------------------
-
-    async def broadcast_event(self, payload: dict) -> None:
-        """Forward an event from the TCP/host path to all connected web clients."""
-        await self._broadcast_web(payload)
-
-    async def _broadcast_web(self, payload: dict, exclude: str | None = None) -> None:
-        if not self._ws_clients:
+    async def kick(self, nick: str) -> None:
+        outbox, hang_up = self._outboxes.get(nick), self._ws_clients.get(nick)
+        if outbox is None or hang_up is None:
             return
-        # Each browser has a key of its own, so each gets its own envelope.
-        dead = []
-        for nick, ws in list(self._ws_clients.items()):
-            if nick == exclude:
-                continue
-            key = self._ws_keys.get(nick)
-            if key is None:
-                continue
-            try:
-                await ws.send_json(webe2e.encrypt(key, payload))
-            except Exception:
-                dead.append(nick)
-        for nick in dead:
-            self._ws_clients.pop(nick, None)
-            self._ws_keys.pop(nick, None)
+        outbox.put(proto.make_kicked())
+        await outbox.finish(2.0)
+        await hang_up()
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
     def _make_nick(self, raw: str, prefix: str = "") -> str:
-        sanitized = "".join(c for c in raw if c in _ALLOWED_NICK)[:20]
+        sanitized = "".join(c for c in str(raw) if c in _ALLOWED_NICK)[:20]
         base = prefix + (sanitized or "user")
         # One pool with the native clients, including nicks of users who have
         # left: see ChatServer._used_nicks.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "haze"
-version = "2.12.2"
+version = "2.12.3"
 description = "Anonymous encrypted P2P chat — Haze Protocol"
 requires-python = ">=3.11"
 dependencies = [
@@ -17,7 +17,7 @@ dependencies = [
     "qrcode>=8.0",
     "sounddevice>=0.4.6",
     "numpy>=1.26",
-    "aiohttp>=3.9",
+    "aiohttp>=3.14.4",
 ]
 
 [project.scripts]

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import concurrent.futures
 import io
 import math
 import mimetypes
@@ -30,7 +31,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QIcon, QCloseEvent, QPixmap, QPainter, QLinearGradient,
     QRadialGradient, QColor, QPen, QBrush, QFont, QKeySequence, QShortcut, QImage,
-    QPainterPath, QRegion, QMovie,
+    QPainterPath, QRegion, QMovie, QImageReader,
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -38,6 +39,8 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 from ..tor.controller import TorController
 from .popup import WINDOW_RADIUS, _blur_pixmap, _clip_to_window_corners, _Popup
 from .tor_connection import TorConnectionWidget
+from ..crypto import session_auth
+from ..network import ports
 from ..network.server import ChatServer
 from ..network.client import ChatClient
 from ..secure.memory import full_wipe
@@ -56,11 +59,17 @@ log = get_logger("ui")
 
 # File-transfer limits live with the protocol now, so the UI, the chat server
 # and the web bridge all enforce the same numbers.
-from ..network.protocol import MAX_FILE_BYTES, MAX_FILE_CHUNKS  # noqa: E402
+from ..network.protocol import MAX_FILE_BYTES, MAX_FILE_CHUNKS, MAX_UPLOADS_PER_SENDER  # noqa: E402
 # In-flight transfers held per session. Each one buys the sender a reassembly
 # buffer and a widget in the receiver's window, so an unbounded count is a way
 # to exhaust a peer's memory without ever finishing a transfer.
-MAX_INFLIGHT_TRANSFERS = 16
+MAX_INFLIGHT_TRANSFERS = 32
+# What one participant may hold of that, so nobody can use up everyone's.
+MAX_TRANSFERS_PER_SENDER = MAX_UPLOADS_PER_SENDER
+# Unfinished transfers together may hold this much, and one that has received
+# nothing for this long is given up.
+MAX_BUFFERED_BYTES = 3 * MAX_FILE_BYTES
+TRANSFER_IDLE_SECS = 300.0
 
 
 def _plain(label: "QLabel") -> "QLabel":
@@ -73,6 +82,42 @@ def _plain(label: "QLabel") -> "QLabel":
     """
     label.setTextFormat(Qt.TextFormat.PlainText)
     return label
+
+
+# Pictures shown without being asked for: raster formats only. SVG is a
+# document, not a picture — a 2 KB one can take minutes to draw, and any guest
+# could freeze everyone's window with it. Everything else is a plain download.
+_MAX_PREVIEW_PIXELS = 64_000_000
+
+
+def _raster_format(data: bytes) -> bytes | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return b"png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return b"jpeg"
+    if data.startswith(b"BM"):
+        return b"bmp"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return b"webp"
+    return None
+
+
+def _preview_pixmap(data: bytes, max_width: int = 240) -> "QPixmap | None":
+    fmt = _raster_format(data)
+    if fmt is None:
+        return None
+    buf = QBuffer()
+    buf.setData(QByteArray(data))
+    buf.open(QBuffer.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buf, fmt)
+    size = reader.size()
+    if not size.isValid() or size.width() * size.height() > _MAX_PREVIEW_PIXELS:
+        return None
+    image = reader.read()
+    if image.isNull():
+        return None
+    return QPixmap.fromImage(image).scaledToWidth(
+        min(max_width, image.width()), Qt.TransformationMode.SmoothTransformation)
 
 
 def _notification_safe(text: str) -> str:
@@ -219,6 +264,8 @@ class _NetBridge(QObject):
         self._server: ChatServer | None = None
         self._client: ChatClient | None = None
         self._web_server = None   # WebChatServer | None, imported lazily
+        self._connecting: "concurrent.futures.Future | None" = None
+        self.stopped = False
 
     def start(self) -> None:
         self._thread.start()
@@ -227,112 +274,111 @@ class _NetBridge(QObject):
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
-    def _emit(self, event: dict) -> None:
-        self.event_received.emit(event)
-        if self._web_server is not None:
-            asyncio.run_coroutine_threadsafe(
-                self._web_server.broadcast_event(event), self._loop
-            )
-
-    def _qt_only_emit(self, event: dict) -> None:
-        """Signal Qt without triggering web broadcast (used for web-originated join/leave)."""
-        self.event_received.emit(event)
+    def _submit(self, coro) -> "concurrent.futures.Future | None":
+        if self.stopped:
+            coro.close()
+            return None
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
     def start_server(self, nick: str, local_port: int, http_port: int,
                      renew_circuit_cb=None, session_password: str = "",
-                     onion_address: str = "") -> None:
-        from ..network.web_server import WebChatServer
-        self._server = ChatServer(nick, local_port, self._emit,
-                                  session_password=session_password,
-                                  onion_address=onion_address)
-        asyncio.run_coroutine_threadsafe(self._server.start(), self._loop)
-        self._web_server = WebChatServer(
-            nick, http_port, self._server, self._qt_only_emit, self._loop,
-            renew_circuit_cb=renew_circuit_cb,
-            session_password=session_password,
-        )
-        asyncio.run_coroutine_threadsafe(self._web_server.start(), self._loop)
+                     onion_address: str = "", local_sock=None, http_sock=None) -> str | None:
+        """Start both servers. Returns what went wrong, or None."""
+        # Whatever the server reports goes to Qt only; it passes events on to
+        # the native and browser guests itself.
+        emit = self.event_received.emit
+        try:
+            from ..network.web_server import WebChatServer
+            self._server = ChatServer(nick, local_port, emit,
+                                      session_password=session_password,
+                                      onion_address=onion_address)
+            self._web_server = WebChatServer(
+                nick, http_port, self._server, emit, self._loop,
+                renew_circuit_cb=renew_circuit_cb,
+                session_password=session_password,
+                onion_address=onion_address,
+            )
+            for fut in (self._submit(self._server.start(local_sock)),
+                        self._submit(self._web_server.start(http_sock))):
+                fut.result(timeout=5.0)
+        except Exception as exc:
+            log.error("session servers failed to start: %r", exc)
+            return str(exc) or type(exc).__name__
+        return None
 
     def start_client(self, nick: str, onion_host: str, socks_port: int,
                      session_password: str = "") -> None:
-        self._client = ChatClient(nick, onion_host, socks_port, self._emit,
+        self._client = ChatClient(nick, onion_host, socks_port, self.event_received.emit,
                                   session_password=session_password)
-        asyncio.run_coroutine_threadsafe(self._client.connect(), self._loop)
+        self._connecting = self._submit(self._client.connect())
 
     def send_chat(self, content: str, msg_id: str | None = None,
                   reply_to_nick: str | None = None, reply_to_content: str | None = None,
                   disappear_secs: int = 0) -> None:
         if self._server:
-            asyncio.run_coroutine_threadsafe(
-                self._server.send_chat(content, msg_id, reply_to_nick, reply_to_content, disappear_secs), self._loop)
+            self._submit(self._server.send_chat(content, msg_id, reply_to_nick, reply_to_content, disappear_secs))
         elif self._client:
-            asyncio.run_coroutine_threadsafe(
-                self._client.send_chat(content, msg_id, reply_to_nick, reply_to_content, disappear_secs), self._loop)
+            self._submit(self._client.send_chat(content, msg_id, reply_to_nick, reply_to_content, disappear_secs))
 
-    def send_panic(self) -> None:
-        futs = []
-        if self._server:
-            futs.append(asyncio.run_coroutine_threadsafe(self._server.send_panic(), self._loop))
-        elif self._client:
-            futs.append(asyncio.run_coroutine_threadsafe(self._client.send_panic(), self._loop))
-        for f in futs:
-            try:
-                f.result(timeout=2.0)
-            except Exception:
-                pass
+    def send_panic(self) -> "concurrent.futures.Future | None":
+        """Done once the notice is on its way."""
+        peer = self._server or self._client
+        return self._submit(peer.send_panic()) if peer else None
 
     def send_file(self, file_id: str, filename: str, mime: str, data: bytes) -> None:
         if self._server:
-            asyncio.run_coroutine_threadsafe(
-                self._server.send_file(file_id, filename, mime, data), self._loop
-            )
+            self._submit(self._server.send_file(file_id, filename, mime, data))
         elif self._client:
-            asyncio.run_coroutine_threadsafe(
-                self._client.send_file(file_id, filename, mime, data), self._loop
-            )
+            self._submit(self._client.send_file(file_id, filename, mime, data))
 
     def kick_client(self, nick: str) -> None:
         if self._server:
-            asyncio.run_coroutine_threadsafe(
-                self._server.kick_client(nick), self._loop
-            )
+            self._submit(self._server.kick_client(nick))
 
     def send_typing(self, is_typing: bool) -> None:
         if self._server:
-            asyncio.run_coroutine_threadsafe(self._server.send_typing(is_typing), self._loop)
+            self._submit(self._server.send_typing(is_typing))
         elif self._client:
-            asyncio.run_coroutine_threadsafe(self._client.send_typing(is_typing), self._loop)
+            self._submit(self._client.send_typing(is_typing))
 
     def send_delete(self, msg_id: str) -> None:
         if self._server:
-            asyncio.run_coroutine_threadsafe(self._server.send_delete(msg_id), self._loop)
+            self._submit(self._server.send_delete(msg_id))
         elif self._client:
-            asyncio.run_coroutine_threadsafe(self._client.send_delete(msg_id), self._loop)
+            self._submit(self._client.send_delete(msg_id))
 
     def send_edit(self, msg_id: str, content: str) -> None:
         if self._server:
-            asyncio.run_coroutine_threadsafe(self._server.send_edit(msg_id, content), self._loop)
+            self._submit(self._server.send_edit(msg_id, content))
         elif self._client:
-            asyncio.run_coroutine_threadsafe(self._client.send_edit(msg_id, content), self._loop)
+            self._submit(self._client.send_edit(msg_id, content))
 
     def send_ping(self, ts: float) -> None:
         if self._client:
-            asyncio.run_coroutine_threadsafe(self._client.send_ping(ts), self._loop)
+            self._submit(self._client.send_ping(ts))
+
+    def begin_stop(self) -> list:
+        """Start shutting down; hand the result to finish_stop. Split in two so
+        several sessions can go down at the same time."""
+        if self.stopped:
+            return []
+        if self._connecting is not None:
+            self._connecting.cancel()          # it would go on retrying
+        futs = [self._submit(coro) for coro in (
+            self._web_server.stop() if self._web_server else None,
+            self._server.stop() if self._server else None,
+            self._client.disconnect() if self._client else None,
+        ) if coro is not None]
+        self.stopped = True
+        return futs
+
+    def finish_stop(self, futs: list, timeout: float = 3.0) -> None:
+        concurrent.futures.wait(futs, timeout=timeout)
+        self._loop.call_soon_threadsafe(self._loop.stop)
 
     def stop(self) -> None:
-        futs = []
-        if self._web_server:
-            futs.append(asyncio.run_coroutine_threadsafe(self._web_server.stop(), self._loop))
-        if self._server:
-            futs.append(asyncio.run_coroutine_threadsafe(self._server.stop(), self._loop))
-        if self._client:
-            futs.append(asyncio.run_coroutine_threadsafe(self._client.disconnect(), self._loop))
-        for f in futs:
-            try:
-                f.result(timeout=3.0)
-            except Exception:
-                pass
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        if not self.stopped:
+            self.finish_stop(self.begin_stop())
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -351,9 +397,14 @@ class ChatSession:
         http_port: int = 0,
         service_id: str | None = None,
         session_password: str = "",
+        local_sock=None,
+        http_sock=None,
     ) -> None:
         self.mode = mode
-        self.nick = nick
+        self.nick = nick              # join mode: replaced by what the host gave us
+        self.wanted_nick = nick       # what to ask for, also when reconnecting
+        self.local_sock = local_sock
+        self.http_sock = http_sock
         self.onion_url = onion_url
         self.local_port = local_port
         self.http_port = http_port
@@ -396,6 +447,46 @@ class ChatSession:
         self.reply_bar: "QWidget | None" = None
         self._reply_to: "dict | None" = None
 
+    # ── Messages ──
+
+    def forget_message(self, msg_id: str) -> None:
+        """Deleted: nothing of its text may stay in memory or reach the vault."""
+        for m in self.messages:
+            if m.get("msg_id") == msg_id:
+                m["content"] = ""
+                m["deleted"] = True
+                m.pop("reply_to_nick", None)
+                m.pop("reply_to_content", None)
+                break
+
+    def edit_message(self, msg_id: str, content: str) -> None:
+        for m in self.messages:
+            if m.get("msg_id") == msg_id:
+                m["content"] = content
+                m["edited"] = True
+                break
+
+    def drop_message(self, msg_id: str) -> None:
+        """Disappeared: gone altogether."""
+        self.messages[:] = [m for m in self.messages if m.get("msg_id") != msg_id]
+
+    # ── Transfers being received ──
+
+    def drop_transfer(self, file_id: str) -> None:
+        buf = self.file_buffers.pop(file_id, None)
+        if buf is not None:
+            buf["widget"].set_failed()
+
+    def drop_transfers(self, nick: str | None = None) -> None:
+        """Give up on everything still coming in, or on `nick`'s part of it."""
+        for fid in [f for f, b in self.file_buffers.items() if nick in (None, b["nick"])]:
+            self.drop_transfer(fid)
+
+    def drop_stale_transfers(self) -> None:
+        limit = time.monotonic() - TRANSFER_IDLE_SECS
+        for fid in [f for f, b in self.file_buffers.items() if b["last"] < limit]:
+            self.drop_transfer(fid)
+
     @property
     def label(self) -> str:
         mode_str = "HOST" if self.mode == "host" else "JOIN"
@@ -407,7 +498,7 @@ class ChatSession:
 # ──────────────────────────────────────────────────────────────────────
 
 class _SessionCreatorThread(QThread):
-    success = pyqtSignal(str, str, int, int)   # onion, service_id, local_port, http_port
+    success = pyqtSignal(str, str, object, object)   # onion, service_id, chat socket, http socket
     failure = pyqtSignal(str)
 
     def __init__(self, tor: "TorController") -> None:
@@ -415,15 +506,14 @@ class _SessionCreatorThread(QThread):
         self._tor = tor
 
     def run(self) -> None:
-        import random as _random
-        local_port = _random.randint(50000, 59999)
-        http_port = _random.randint(50000, 59999)
-        while http_port == local_port:
-            http_port = _random.randint(50000, 59999)
+        local_sock, http_sock = ports.reserve(), ports.reserve()
         try:
-            onion, service_id = self._tor.create_additional_hidden_service(local_port, http_port)
-            self.success.emit(onion, service_id, local_port, http_port)
+            onion, service_id = self._tor.create_additional_hidden_service(
+                local_sock.getsockname()[1], http_sock.getsockname()[1])
+            self.success.emit(onion, service_id, local_sock, http_sock)
         except Exception as exc:
+            local_sock.close()
+            http_sock.close()
             self.failure.emit(str(exc))
 
 
@@ -2142,21 +2232,22 @@ class FileMessage(QWidget, _BlurMixin):
             return
 
         try:
-            is_gif = self._mime == "image/gif" or data[:6] in (b"GIF87a", b"GIF89a")
-            if is_gif and self._start_gif(data):
+            # By what the bytes are, not by what the sender calls them.
+            if data[:6] in (b"GIF87a", b"GIF89a"):
+                self._start_gif(data)
                 return
-
-            px = QPixmap()
-            px.loadFromData(data)
-            if not px.isNull():
-                px = px.scaledToWidth(
-                    min(240, px.width()),
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+            px = _preview_pixmap(data)
+            if px is not None:
                 self._preview_lbl.setPixmap(px)
                 self._preview_lbl.show()
         except Exception:
             pass
+
+    def set_failed(self) -> None:
+        """The transfer will not be completed."""
+        if hasattr(self, "_dl_btn"):
+            self._dl_btn.setText(t("file_failed"))
+            self._dl_btn.setEnabled(False)
 
     def _start_gif(self, data: bytes) -> bool:
         gif_bytes = QByteArray(data)
@@ -2164,7 +2255,12 @@ class FileMessage(QWidget, _BlurMixin):
         buf.setData(gif_bytes)
         if not buf.open(QBuffer.OpenModeFlag.ReadOnly):
             return False
+        size = QImageReader(buf, b"gif").size()
+        buf.seek(0)
+        if size.width() * size.height() > _MAX_PREVIEW_PIXELS:
+            return False
         movie = QMovie(self)
+        movie.setFormat(b"gif")
         movie.setDevice(buf)
         # CacheAll would decode and retain every frame at its native
         # resolution for the lifetime of the widget — a large real-world
@@ -2604,22 +2700,35 @@ class _SettingsPopup(_Popup):
     def _set_vault_lock(self) -> None:
         pw, ok = QInputDialog.getText(self, t("vault_lock"), t("vault_password_new"),
                                       QLineEdit.EchoMode.Password)
-        if ok:
-            if pw:
-                self._main_win._settings["vault_lock_hash"] = make_lock_hash(pw)
-            else:
-                self._main_win._settings["vault_lock_hash"] = ""
-            _app_settings.save(self._main_win._settings)
+        if not ok:
+            return
+        settings = self._main_win._settings
+        if pw:
+            if check_decoy(pw, settings.get("vault_decoy_hash", "")):
+                QMessageBox.warning(self, "Haze", t("vault_same_password"))
+                return
+            settings["vault_lock_hash"] = make_lock_hash(pw)
+            _app_vault.protect_open_sessions(pw)
+        else:
+            settings["vault_lock_hash"] = ""
+            # Never asked for without a lock.
+            settings["vault_decoy_hash"] = ""
+        _app_settings.save(settings)
 
     def _set_vault_decoy(self) -> None:
+        settings = self._main_win._settings
+        if not settings.get("vault_lock_hash", ""):
+            QMessageBox.information(self, "Haze", t("vault_decoy_needs_lock"))
+            return
         pw, ok = QInputDialog.getText(self, t("vault_decoy"), t("vault_password_new"),
                                       QLineEdit.EchoMode.Password)
-        if ok:
-            if pw:
-                self._main_win._settings["vault_decoy_hash"] = make_decoy_hash(pw)
-            else:
-                self._main_win._settings["vault_decoy_hash"] = ""
-            _app_settings.save(self._main_win._settings)
+        if not ok:
+            return
+        if pw and check_lock(pw, settings["vault_lock_hash"]):
+            QMessageBox.warning(self, "Haze", t("vault_same_password"))
+            return
+        settings["vault_decoy_hash"] = make_decoy_hash(pw) if pw else ""
+        _app_settings.save(settings)
 
     def _select_theme(self, theme_id: str) -> None:
         for tid, btn in self._theme_btns.items():
@@ -2666,8 +2775,7 @@ class _VaultPopup(_Popup):
         self._messages = messages
         self._participants = participants
         self._pending_session: dict | None = None
-        self._decoy_mode = False
-        self._vault_password: str = ""
+        self._vault_password: str = ""   # of the lock, once entered
 
         panel = self._make_panel(520, 640)
         outer = QVBoxLayout(panel)
@@ -2685,8 +2793,9 @@ class _VaultPopup(_Popup):
 
         # If no vault lock is set, skip straight to list
         if not main_win._settings.get("vault_lock_hash", ""):
-            self._stack.setCurrentIndex(1)
+            self._show_list()
         else:
+            # The list stays empty until the right password is in.
             self._stack.setCurrentIndex(0)
 
     # ── Page 0: vault lock ────────────────────────────────────────────
@@ -2730,21 +2839,26 @@ class _VaultPopup(_Popup):
         pw = self._lock_input.text()
         settings = self._main_win._settings
 
-        if check_decoy(pw, settings.get("vault_decoy_hash", "")):
+        # The lock first: with the same password for both (older versions let
+        # one set that) a normal unlock deleted every saved session.
+        if check_lock(pw, settings.get("vault_lock_hash", "")):
+            self._upgrade_legacy_hashes(pw, settings)
+            _app_vault.protect_open_sessions(pw)
+        elif check_decoy(pw, settings.get("vault_decoy_hash", "")):
+            # From here on this has to look like any other empty vault.
             self._upgrade_legacy_hashes(pw, settings, key="vault_decoy_hash")
-            self._decoy_mode = True
             for s in _app_vault.list_sessions():
                 _app_vault.delete_session(s["path"])
-            self._stack.setCurrentIndex(1)
-            return
-
-        if check_lock(pw, settings.get("vault_lock_hash", "")):
-            self._decoy_mode = False
-            self._vault_password = pw
-            self._upgrade_legacy_hashes(pw, settings)
-            self._stack.setCurrentIndex(1)
         else:
             self._lock_err.setText(t("vault_lock_wrong"))
+            return
+        self._vault_password = pw
+        self._lock_input.clear()
+        self._show_list()
+
+    def _show_list(self) -> None:
+        self._refresh_sessions()
+        self._stack.setCurrentIndex(1)
 
     def _upgrade_legacy_hashes(self, password: str, settings: dict,
                                key: str = "vault_lock_hash") -> None:
@@ -2810,7 +2924,7 @@ class _VaultPopup(_Popup):
         save_btn = QPushButton(t("vault_save_session"))
         save_btn.setObjectName("sendBtn")
         save_btn.setFixedHeight(42)
-        save_btn.clicked.connect(lambda: self._stack.setCurrentIndex(2))
+        save_btn.clicked.connect(self._show_save_page)
         il.addWidget(save_btn)
 
         il.addWidget(self._hsep())
@@ -2831,8 +2945,6 @@ class _VaultPopup(_Popup):
         scroll.setStyleSheet("border: none; background: transparent;")
         scroll.viewport().setStyleSheet("background: transparent;")
         il.addWidget(scroll)
-
-        self._refresh_sessions()
         return w
 
     def _refresh_sessions(self) -> None:
@@ -2840,13 +2952,6 @@ class _VaultPopup(_Popup):
             item = self._sessions_lay.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-        if self._decoy_mode:
-            empty = QLabel(t("vault_decoy_active"))
-            empty.setStyleSheet("color: #444; font-size: 12px; padding: 20px;")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._sessions_lay.addWidget(empty)
-            self._sessions_lay.addStretch()
-            return
         sessions = _app_vault.list_sessions()
         if not sessions:
             empty = QLabel(t("vault_empty"))
@@ -2905,14 +3010,36 @@ class _VaultPopup(_Popup):
 
     def _start_view(self, session: dict) -> None:
         self._pending_session = session
-        try:
-            data = _app_vault.load_session(self._vault_password, session["path"])
+        # The vault's own password first, then the empty one: that is how
+        # versions up to 2.12.2 saved when the vault had no lock.
+        for password in dict.fromkeys((self._vault_password, "")):
+            try:
+                data = _app_vault.load_session(password, session["path"])
+            except Exception:
+                continue
             self._populate_view_page(data)
             self._stack.setCurrentIndex(4)
-        except Exception:
-            self._pass_input.clear()
-            self._pass_err.setText(t("vault_wrong_password"))
-            self._stack.setCurrentIndex(3)
+            if not password:
+                self._ask_to_protect()
+            return
+        self._pass_input.clear()
+        self._pass_err.setText(t("vault_wrong_password") if self._vault_password else "")
+        self._stack.setCurrentIndex(3)
+
+    def _ask_to_protect(self) -> None:
+        """The session just opened has no password; have the user set one."""
+        pw, ok = QInputDialog.getText(self, t("vault"), t("vault_unprotected"),
+                                      QLineEdit.EchoMode.Password)
+        if not ok or not pw:
+            return
+        again, ok = QInputDialog.getText(self, t("vault"), t("vault_password_confirm"),
+                                         QLineEdit.EchoMode.Password)
+        if not ok:
+            return
+        if again != pw:
+            QMessageBox.warning(self, "Haze", t("vault_password_mismatch"))
+            return
+        _app_vault.protect_open_sessions(pw, self._pending_session["path"])
 
     def _delete_session(self, session: dict) -> None:
         _app_vault.delete_session(session["path"])
@@ -2940,6 +3067,23 @@ class _VaultPopup(_Popup):
         self._save_name.setPlaceholderText("My session…")
         il.addWidget(self._save_name)
 
+        # Without a vault lock there is no password yet to encrypt with.
+        self._save_pw_box = QWidget()
+        pl = QVBoxLayout(self._save_pw_box)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(12)
+        self._save_pw, self._save_pw2 = QLineEdit(), QLineEdit()
+        for field, label in ((self._save_pw, "vault_password_prompt"),
+                             (self._save_pw2, "vault_password_confirm")):
+            lbl = QLabel(t(label))
+            lbl.setObjectName("popupSectionLabel")
+            pl.addWidget(lbl)
+            field.setFixedHeight(40)
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+            field.returnPressed.connect(self._do_save)
+            pl.addWidget(field)
+        il.addWidget(self._save_pw_box)
+
         self._save_err = QLabel("")
         self._save_err.setStyleSheet("color: #ff3b30; font-size: 11px;")
         self._save_err.setWordWrap(True)
@@ -2955,9 +3099,14 @@ class _VaultPopup(_Popup):
 
         return w
 
+    def _show_save_page(self) -> None:
+        self._save_pw_box.setVisible(not self._vault_password)
+        self._stack.setCurrentIndex(2)
+
     def _do_save(self) -> None:
         name = self._save_name.text().strip()
-        chat_msgs = [m for m in self._messages if m.get("type") == "chat"]
+        chat_msgs = [m for m in self._messages
+                     if m.get("type") == "chat" and not m.get("deleted")]
 
         if not name:
             self._save_err.setText(t("vault_session_name"))
@@ -2966,12 +3115,22 @@ class _VaultPopup(_Popup):
             self._save_err.setText(t("vault_no_messages"))
             return
 
+        password = self._vault_password
+        if not password:
+            password = self._save_pw.text()
+            if not password:
+                self._save_err.setText(t("vault_password_needed"))
+                return
+            if password != self._save_pw2.text():
+                self._save_err.setText(t("vault_password_mismatch"))
+                return
+
         try:
-            _app_vault.save_session(self._vault_password, name, chat_msgs, self._participants)
-            self._save_name.clear()
+            _app_vault.save_session(password, name, chat_msgs, self._participants)
+            for field in (self._save_name, self._save_pw, self._save_pw2):
+                field.clear()
             self._save_err.clear()
-            self._refresh_sessions()
-            self._stack.setCurrentIndex(1)
+            self._show_list()
         except Exception as exc:
             self._save_err.setText(str(exc))
 
@@ -3271,12 +3430,13 @@ class _NewSessionPopup(_Popup):
         self._err_lbl.clear()
         pw = self._pw_input.text().strip()
         if self._mode == "join":
-            onion = self._onion_input.text().strip().rstrip("/")
-            if not onion:
+            if not self._onion_input.text().strip():
                 self._err_lbl.setText(t("onion_required"))
                 return
-            if not onion.endswith(".onion"):
-                onion += ".onion"
+            onion = session_auth.valid_onion(self._onion_input.text())
+            if not onion:
+                self._err_lbl.setText(t("onion_invalid"))
+                return
             session = ChatSession(mode="join", nick=nick, onion_url=onion,
                                   session_password=pw)
             self._on_ready(session)
@@ -3290,14 +3450,16 @@ class _NewSessionPopup(_Popup):
             self._worker.failure.connect(self._on_hs_error)
             self._worker.start()
 
-    def _on_hs_ready(self, onion: str, service_id: str, local_port: int, http_port: int) -> None:
+    def _on_hs_ready(self, onion: str, service_id: str, local_sock, http_sock) -> None:
         session = ChatSession(
             mode="host",
             nick=self._nick_input.text().strip(),
             onion_url=onion,
-            local_port=local_port,
-            http_port=http_port,
+            local_port=local_sock.getsockname()[1],
+            http_port=http_sock.getsockname()[1],
             service_id=service_id,
+            local_sock=local_sock,
+            http_sock=http_sock,
             session_password=getattr(self, "_pending_password", ""),
         )
         self._on_ready(session)
@@ -3383,7 +3545,10 @@ class MainWindow(QMainWindow):
             onion_url=onion_url,
             local_port=tor.local_port if mode == "host" else 0,
             http_port=tor.http_port if mode == "host" else 0,
+            service_id=getattr(tor, "service_id", None) if mode == "host" else None,
             session_password=session_password,
+            local_sock=getattr(tor, "local_sock", None) if mode == "host" else None,
+            http_sock=getattr(tor, "http_sock", None) if mode == "host" else None,
         )
         self._add_session(initial)
 
@@ -3491,15 +3656,7 @@ class MainWindow(QMainWindow):
         next_session = self._sessions[idx - 1 if idx > 0 else 1]
         self._sessions.remove(session)
 
-        session.bridge.stop()
-        ping_timer = getattr(session, "_ping_timer", None)
-        if ping_timer:
-            ping_timer.stop()
-        if session.service_id:
-            try:
-                self.tor.remove_service(session.service_id)
-            except Exception:
-                pass
+        self._stop_session_network(session)
 
         self._tab_bar.remove_tab(session)
         self._content_stack.removeWidget(session.content_widget)
@@ -3508,6 +3665,46 @@ class MainWindow(QMainWindow):
         if self._active is session:
             self._active = None
             self._switch_session(next_session)
+
+    def _stop_session_network(self, session: ChatSession) -> None:
+        session.connected = False
+        try:
+            session.bridge.event_received.disconnect()
+        except TypeError:                      # was not connected
+            pass
+        session.bridge.stop()
+        self._stop_ping_timer(session)
+        session.drop_transfers()
+        if session.service_id:
+            try:
+                self.tor.remove_service(session.service_id)
+            except Exception:
+                pass
+            session.service_id = None
+
+    def _leave_session(self, session: ChatSession) -> None:
+        """The Disconnect button. Closes the tab; the last one stays open, so
+        there is still something to read and to reconnect from."""
+        if session.connected:
+            question = "leave_host_confirm" if session.mode == "host" else "disconnect_confirm"
+            if QMessageBox.question(self, "Haze", t(question)) != QMessageBox.StandardButton.Yes:
+                return
+        if len(self._sessions) > 1:
+            self._close_session(session)
+            return
+        if session.bridge.stopped:
+            return                             # nothing left to disconnect
+        self._stop_session_network(session)
+        self._append_system(session, t("session_ended"))
+        self._show_offline(session)
+
+    def _show_offline(self, session: ChatSession) -> None:
+        if session is self._active:
+            self._title_bar.set_badge(t("protocol_lost"), active=False)
+        if session.mode == "join":
+            self._append_reconnect_banner(session)
+        elif session.msg_input:
+            session.msg_input.setEnabled(False)
 
     def _session_tab_menu(self, pos, session: ChatSession) -> None:
         if len(self._sessions) <= 1:
@@ -3735,19 +3932,25 @@ class MainWindow(QMainWindow):
             slogan.show()
         QTimer.singleShot(100, _place_slogan)
         if session.mode == "host":
-            session.connected = True
-            session._handshake_done = True
-            self._append_system(session, t("chat_started"))
-            session.bridge.start_server(
+            error = session.bridge.start_server(
                 session.nick, session.local_port, session.http_port,
                 renew_circuit_cb=self.tor.renew_circuit,
                 session_password=session.session_password,
                 onion_address=session.onion_url,
+                local_sock=session.local_sock, http_sock=session.http_sock,
             )
+            if error is None:
+                session.connected = True
+                session._handshake_done = True
+                self._append_system(session, t("chat_started"))
+            else:
+                self._stop_session_network(session)
+                self._append_system(session, t("server_start_failed").format(error))
+                self._show_offline(session)
         else:
             self._append_system(session, t("connecting_to").format(session.onion_url))
             session.bridge.start_client(
-                session.nick, session.onion_url, self.tor.socks_port,
+                session.wanted_nick, session.onion_url, self.tor.socks_port,
                 session_password=session.session_password,
             )
         QTimer.singleShot(500, lambda s=session: setattr(s, "auto_scroll", True))
@@ -3766,6 +3969,10 @@ class MainWindow(QMainWindow):
             session.connected = True
             session._handshake_done = True
             self._append_system(session, t("connected"))
+            if session.mode == "join":
+                self._take_assigned_nick(session, event.get("nick"))
+            if session.msg_input:
+                session.msg_input.setEnabled(True)
             self._remove_reconnect_banner(session)
             if session.mode == "join":
                 self._start_ping_timer(session)
@@ -3807,7 +4014,7 @@ class MainWindow(QMainWindow):
                     s.msg_layout.removeWidget(w)
                     w.deleteLater()
                     s.msg_widgets.pop(mid, None)
-                if ev in s.messages:
+                if ev in s.messages:           # by object: it may have no id
                     s.messages.remove(ev)
 
             bubble = MessageBubble(
@@ -3836,6 +4043,7 @@ class MainWindow(QMainWindow):
             self._add_user_to_list(session, event["nick"])
             self._append_system(session, t("joined").format(event["nick"]))
         elif kind == "leave":
+            session.drop_transfers(event["nick"])
             self._remove_user_from_list(session, event["nick"])
             self._append_system(session, t("left").format(event["nick"]))
         elif kind == "userlist":
@@ -3861,19 +4069,13 @@ class MainWindow(QMainWindow):
                 self._append_widget(session, PanicBanner(nick), animate=True)
                 self._show_panic_dialog(nick)
         elif kind == "disconnected":
-            if not session.connected or not getattr(session, "_handshake_done", False):
-                self._append_system(session, t("auth_failed_msg"))
-                if session.msg_input:
-                    session.msg_input.setEnabled(False)
-                if session is self._active:
-                    self._title_bar.set_badge(t("protocol_lost"), active=False)
-            else:
-                session.connected = False
-                self._append_system(session, t("disconnected"))
-                if session is self._active:
-                    self._title_bar.set_badge(t("protocol_lost"), active=False)
-                if session.mode == "join":
-                    self._append_reconnect_banner(session)
+            # Never got in: the host is offline or not reachable yet. A wrong
+            # password has an event of its own ("auth_failed").
+            self._append_system(session, t("disconnected" if session._handshake_done
+                                           else "host_unreachable"))
+            session.connected = False
+            session.drop_transfers()
+            self._show_offline(session)
             self._stop_ping_timer(session)
         elif kind == "auth_failed":
             session.connected = False
@@ -3905,11 +4107,7 @@ class MainWindow(QMainWindow):
                 w = session.msg_widgets.get(msg_id)
                 if w and isinstance(w, MessageBubble):
                     w.mark_deleted()
-            for m in session.messages:
-                if m.get("msg_id") == msg_id:
-                    m["content"] = ""
-                    m["deleted"] = True
-                    break
+            session.forget_message(msg_id)
 
         elif kind == "edit":
             msg_id = event.get("msg_id", "")
@@ -3922,11 +4120,7 @@ class MainWindow(QMainWindow):
                 w = session.msg_widgets.get(msg_id)
                 if w and isinstance(w, MessageBubble):
                     w.update_content(new_content)
-            for m in session.messages:
-                if m.get("msg_id") == msg_id:
-                    m["content"] = new_content
-                    m["edited"] = True
-                    break
+            session.edit_message(msg_id, new_content)
 
         elif kind == "pong":
             if session.ping_sent_at > 0:
@@ -3954,7 +4148,10 @@ class MainWindow(QMainWindow):
                 return
             if total_chunks <= 0:
                 return
-            if len(session.file_buffers) >= MAX_INFLIGHT_TRANSFERS:
+            session.drop_stale_transfers()
+            senders = [b["nick"] for b in session.file_buffers.values()]
+            if (len(senders) >= MAX_INFLIGHT_TRANSFERS
+                    or senders.count(event.get("nick")) >= MAX_TRANSFERS_PER_SENDER):
                 return
             # The first sender keeps a file_id: a second file_start with the
             # same id would otherwise replace someone's transfer in flight.
@@ -3982,6 +4179,7 @@ class MainWindow(QMainWindow):
                 "chunks": {},
                 "total_chunks": total_chunks,
                 "bytes": 0,
+                "last": time.monotonic(),
                 "widget": widget,
             }
             self._append_widget(session, widget, animate=False)
@@ -4011,9 +4209,12 @@ class MainWindow(QMainWindow):
             if not isinstance(data, str):
                 return
             # base64 inflates by 4/3; compare against the raw-byte budget.
+            # (Padding makes that count come out up to 2 bytes high per chunk.)
             buf["bytes"] += (len(data) * 3) // 4
-            if buf["bytes"] > MAX_FILE_BYTES:
-                session.file_buffers.pop(fid, None)
+            buf["last"] = time.monotonic()
+            held = sum(b["bytes"] for b in session.file_buffers.values())
+            if buf["bytes"] > MAX_FILE_BYTES + 2 * MAX_FILE_CHUNKS or held > MAX_BUFFERED_BYTES:
+                session.drop_transfer(fid)
                 return
             buf["chunks"][idx] = data
             buf["widget"].update_progress(len(buf["chunks"]), buf["total_chunks"])
@@ -4031,6 +4232,7 @@ class MainWindow(QMainWindow):
                 if len(buf["chunks"]) != total:
                     log.warning("file transfer ended with %d of %d chunks; dropped",
                                 len(buf["chunks"]), total)
+                    buf["widget"].set_failed()
                     return
                 try:
                     data = b"".join(
@@ -4038,7 +4240,28 @@ class MainWindow(QMainWindow):
                     )
                     buf["widget"].set_ready(data)
                 except Exception:
-                    pass
+                    buf["widget"].set_failed()
+
+    def _take_assigned_nick(self, session: ChatSession, nick) -> None:
+        """Join mode: be who the host says we are, and start with a fresh user
+        list (the host sends it next)."""
+        if nick:
+            session.nick = nick
+        if session.nick != session.wanted_nick:
+            self._append_system(session, t("you_are_now").format(session.nick))
+        session.host_nick = None
+        session.users.clear()
+        session.user_list.clear()
+        self._add_user_to_list(session, session.nick, is_self=True)
+        self._tab_bar.update_label(session)
+        if session is self._active:
+            self._title_bar.update_for_session(session)
+
+    def _can_send(self, session: ChatSession) -> bool:
+        if session.connected:
+            return True
+        self._append_system(session, t("not_connected"))
+        return False
 
     # ── Notifications ────────────────────────────────────────────────
 
@@ -4098,7 +4321,7 @@ class MainWindow(QMainWindow):
 
     def _attach_file(self, session: ChatSession | None = None) -> None:
         s = session or self._active
-        if not s:
+        if not s or not self._can_send(s):
             return
         path, _ = QFileDialog.getOpenFileName(self, t("attach_file"))
         if not path:
@@ -4147,12 +4370,16 @@ class MainWindow(QMainWindow):
     # ── Typing indicator ─────────────────────────────────────────────
 
     def _on_input_changed(self, session: ChatSession, text: str) -> None:
-        session.bridge.send_typing(bool(text))
+        if session.connected:
+            session.bridge.send_typing(bool(text))
 
     # ── Delete / Edit ────────────────────────────────────────────────
 
     def _request_delete(self, session: ChatSession, msg_id: str) -> None:
+        if not self._can_send(session):
+            return
         session.bridge.send_delete(msg_id)
+        session.forget_message(msg_id)
         # Apply immediately to local bubble (server won't echo back to the sender)
         w = session.msg_widgets.get(msg_id)
         if w and isinstance(w, MessageBubble):
@@ -4163,8 +4390,9 @@ class MainWindow(QMainWindow):
             self, t("edit_dialog_title"), t("edit_dialog_label"),
             QLineEdit.EchoMode.Normal, old_content,
         )
-        if ok and text.strip():
+        if ok and text.strip() and self._can_send(session):
             session.bridge.send_edit(msg_id, text.strip())
+            session.edit_message(msg_id, text.strip())
             # Apply immediately to local bubble
             w = session.msg_widgets.get(msg_id)
             if w and isinstance(w, MessageBubble):
@@ -4173,6 +4401,8 @@ class MainWindow(QMainWindow):
     # ── Voice note ───────────────────────────────────────────────────
 
     def _send_voice_note(self, session: ChatSession, wav_data: bytes) -> None:
+        if not self._can_send(session):
+            return
         try:
             file_id = str(uuid.uuid4())
             filename = f"voice_{datetime.now().strftime('%H%M%S')}.wav"
@@ -4224,12 +4454,6 @@ class MainWindow(QMainWindow):
 
     # ── Latency ping ─────────────────────────────────────────────────
 
-    def _start_ping_timer(self, session: ChatSession) -> None:
-        timer = QTimer(self)
-        timer.timeout.connect(lambda s=session: self._send_ping(s))
-        timer.start(30_000)
-        session._ping_timer = timer  # keep alive
-
     def _send_ping(self, session: ChatSession) -> None:
         if session.mode == "join" and session.connected:
             session.ping_sent_at = time.time()
@@ -4242,7 +4466,7 @@ class MainWindow(QMainWindow):
         if not s or not s.msg_input:
             return
         text = s.msg_input.text().strip()
-        if not text:
+        if not text or not self._can_send(s):      # the text stays in the field
             return
         s.msg_input.clear()
         s.bridge.send_typing(False)
@@ -4267,6 +4491,7 @@ class MainWindow(QMainWindow):
                     s.msg_layout.removeWidget(w)
                     w.deleteLater()
                     s.msg_widgets.pop(mid, None)
+                s.drop_message(mid)
 
             # Group own messages — only first in a run shows "YOU".
             prev = s.messages[-1] if s.messages else None
@@ -4290,7 +4515,8 @@ class MainWindow(QMainWindow):
                 reply_to_content=reply_content or "",
             )
             s.messages.append(
-                {"type": "chat", "nick": s.nick, "content": text, "msg_id": msg_id}
+                {"type": "chat", "nick": s.nick, "content": text, "msg_id": msg_id,
+                 "time": datetime.now().strftime("%H:%M")}
             )
             s.msg_widgets[msg_id] = bubble
             s.msg_owners[msg_id] = s.nick
@@ -4345,23 +4571,16 @@ class MainWindow(QMainWindow):
     def _reconnect_session(self, session: ChatSession) -> None:
         if session.mode != "join" or not session.onion_url:
             return
-        self._stop_ping_timer(session)
-        try:
-            session.bridge.event_received.disconnect()
-        except Exception:
-            pass
-        session.bridge.stop()
+        self._stop_session_network(session)
         session._handshake_done = False
         session.bridge = _NetBridge()
         session.bridge.start()
-        import time as _time
-        _time.sleep(0.05)
         session.bridge.event_received.connect(
             lambda event, s=session: self._safe_handle_event(s, event)
         )
         self._append_system(session, t("connecting_to").format(session.onion_url.removesuffix(".onion")))
         session.bridge.start_client(
-            session.nick, session.onion_url, self.tor.socks_port,
+            session.wanted_nick, session.onion_url, self.tor.socks_port,
             session_password=session.session_password,
         )
 
@@ -4498,8 +4717,9 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Cancel,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self._append_system(self._active, t("panic_triggered"))
-            self._active.bridge.send_panic()
+            # Every session, not only the one in front: all of them are wiped.
+            futs = [f for f in [s.bridge.send_panic() for s in self._sessions] if f]
+            concurrent.futures.wait(futs, timeout=2.0)
             self._execute_panic_wipe()
 
     def _show_panic_dialog(self, nick: str) -> None:
@@ -4517,15 +4737,7 @@ class MainWindow(QMainWindow):
         all_msgs: list = []
         for s in self._sessions:
             all_msgs.extend(s.messages)
-            try:
-                s.bridge.stop()
-            except Exception:
-                pass
-            if s.service_id:
-                try:
-                    self.tor.remove_service(s.service_id)
-                except Exception:
-                    pass
+        self._stop_all_sessions()
         full_wipe(all_msgs, [])
         _cleanup_audio_tmp_files()
         # The log file outlives the process, so it has to go too — otherwise a
@@ -4533,6 +4745,20 @@ class MainWindow(QMainWindow):
         wipe_logs()
         self.tor.cleanup()
         os._exit(0)
+
+    def _stop_all_sessions(self) -> None:
+        """All at once: one that hangs must not delay the others, or a panic."""
+        stopping = [(s.bridge, s.bridge.begin_stop()) for s in self._sessions
+                    if not s.bridge.stopped]
+        deadline = time.monotonic() + 3.0
+        for bridge, futs in stopping:
+            bridge.finish_stop(futs, max(0.0, deadline - time.monotonic()))
+        for s in self._sessions:
+            if s.service_id:
+                try:
+                    self.tor.remove_service(s.service_id)
+                except Exception:
+                    pass
 
     # ── Close ────────────────────────────────────────────────────────
 
@@ -4548,15 +4774,7 @@ class MainWindow(QMainWindow):
         all_msgs: list = []
         for s in self._sessions:
             all_msgs.extend(s.messages)
-            try:
-                s.bridge.stop()
-            except Exception:
-                pass
-            if s.service_id:
-                try:
-                    self.tor.remove_service(s.service_id)
-                except Exception:
-                    pass
+        self._stop_all_sessions()
         full_wipe(all_msgs, [])
         _cleanup_audio_tmp_files()
         self.tor.cleanup()

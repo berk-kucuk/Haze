@@ -14,6 +14,7 @@ from PyQt6.QtGui import (
     QPainter, QRadialGradient, QColor, QLinearGradient, QPixmap, QPainterPath,
 )
 
+from ..crypto import session_auth
 from ..tor.controller import TorController
 from ..tor import bridges
 from ..assets import LOGO_PATH, WORDMARK, LOGO_TRANSPARENT
@@ -437,13 +438,14 @@ class SetupDialog(QDialog):
             return
 
         if self.mode == "join":
-            onion = self._onion_input.text().strip().rstrip("/")
-            if not onion:
+            if not self._onion_input.text().strip():
                 self._status_label.setText(t("onion_required"))
                 return
-            # Auto-append .onion if the user didn't type it.
-            if not onion.endswith(".onion"):
-                onion += ".onion"
+            # With or without ".onion", "http://", a port or a slash.
+            onion = session_auth.valid_onion(self._onion_input.text())
+            if not onion:
+                self._status_label.setText(t("onion_invalid"))
+                return
             self.onion_url = onion
 
         # Assemble the bridge config before touching the network. A failure here

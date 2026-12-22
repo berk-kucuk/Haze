@@ -232,7 +232,7 @@ class ReceiverRulesTestCase(unittest.TestCase):
         self.assertNotIn("f2", self.s.file_buffers)
 
 
-# ── the password brake (H5): serial, slowing, never a lock-out ──────────────
+# ── the password brake (H5): slowing, bounded, never a lock-out ──────────────
 
 class ThrottleTestCase(unittest.IsolatedAsyncioTestCase):
     def make(self):
@@ -259,21 +259,42 @@ class ThrottleTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await th.check(lambda: True),
                         "the right password was refused after others guessed wrong")
 
-    async def test_checks_never_run_in_parallel(self):
+    async def test_only_so_many_checks_wait_at_a_time(self):
+        """Opening many connections at once must not buy unlimited guesses."""
+        from haze.network.server import ThrottleBusy
         th = self.make()
         await th.check(lambda: False)                 # one failure: later checks wait
-        inside = peak = 0
+        checked = 0
+
+        def wrong():
+            nonlocal checked
+            checked += 1
+            return False
 
         async def slow_sleep(secs):
-            nonlocal inside, peak
-            inside += 1
-            peak = max(peak, inside)
-            await asyncio.sleep(0.01)
-            inside -= 1
+            await asyncio.sleep(0.05)
         th._sleep = slow_sleep
-        results = await asyncio.gather(*(th.check(lambda: False) for _ in range(10)))
-        self.assertEqual(results, [False] * 10)
-        self.assertEqual(peak, 1, f"{peak} guesses were being checked at the same time")
+        results = await asyncio.gather(*(th.check(wrong) for _ in range(50)),
+                                       return_exceptions=True)
+        self.assertEqual(checked, th.MAX_WAITING)
+        self.assertEqual(sum(isinstance(r, ThrottleBusy) for r in results), 50 - th.MAX_WAITING)
+        self.assertEqual(th._waiting, [])
+
+    async def test_wrong_guesses_do_not_form_a_line(self):
+        """The right password waited behind every wrong one, 30 s each."""
+        th = self.make()
+        for _ in range(5):
+            await th.check(lambda: False)
+
+        async def slow_sleep(secs):
+            await asyncio.sleep(0.1)
+        th._sleep = slow_sleep
+        guesses = [asyncio.create_task(th.check(lambda: False)) for _ in range(5)]
+        await asyncio.sleep(0)
+        t0 = asyncio.get_running_loop().time()
+        self.assertTrue(await th.check(lambda: True))
+        self.assertLess(asyncio.get_running_loop().time() - t0, 0.3)
+        await asyncio.gather(*guesses)
 
     async def test_failures_age_out(self):
         th = self.make()

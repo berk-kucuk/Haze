@@ -2,7 +2,7 @@
 
 **Anonymous · Encrypted · No Trace**
 
-*Developed for [Maze Linux](https://github.com/berk-kucuk/MazeLinux)*
+*Developed for [Maze Linux](https://mazelinux.com.tr)*
 
 Haze is a peer-to-peer group chat application that routes all traffic through the Tor network. Every session is ephemeral: no accounts, no logs, no persistent keys, no metadata stored anywhere. When the session ends, nothing remains.
 
@@ -179,7 +179,7 @@ obfs4 and Snowflake bridges ship built in, and any of the methods accepts pasted
 | stem >= 1.8.2 | Tor control |
 | cryptography >= 42.0.0 | X25519, ChaCha20-Poly1305, HKDF |
 | python-socks[asyncio] >= 2.4.4 | SOCKS5 proxy for join mode |
-| aiohttp >= 3.9 | Web/WebSocket server for Tor Browser access |
+| aiohttp >= 3.14.4 | Web/WebSocket server for Tor Browser access |
 | qrcode >= 8.0 | QR code generation |
 | sounddevice >= 0.4.6 | Voice note recording (optional) |
 | numpy >= 1.26 | Audio processing for voice notes (optional) |
@@ -201,7 +201,7 @@ sudo pacman -S haze
 1. Import and trust the Maze signing key:
 
    ```bash
-   curl -O https://mazerepo.berkkucukk.com.tr/packages/mazelinux.gpg
+   curl -O https://repo.mazelinux.com.tr/packages/mazelinux.gpg
    gpg --show-keys --with-fingerprint mazelinux.gpg
    sudo pacman-key --add mazelinux.gpg
    sudo pacman-key --lsign-key 7C4D515A6B930CB04794CEF6147C8159B3E2EE5F
@@ -214,7 +214,7 @@ sudo pacman -S haze
    ```ini
    [mazelinux]
    SigLevel = Required DatabaseOptional
-   Server = https://mazerepo.berkkucukk.com.tr/packages
+   Server = https://repo.mazelinux.com.tr/packages
    ```
 
 3. Sync and install:
