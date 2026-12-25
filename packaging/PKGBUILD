@@ -1,7 +1,7 @@
 # Maintainer: Berk Kucuk <berkkucukk@proton.me>
 pkgname=haze
 pkgver=2.12.3
-pkgrel=2
+pkgrel=3
 pkgdesc="Anonymous encrypted P2P chat over the Tor network — for Maze Linux"
 arch=('any')
 url="https://github.com/berk-kucuk/Haze"
@@ -37,6 +37,9 @@ package() {
     install -dm755 "${pkgdir}${_install_dir}"
     cp -r "${_src}/src/haze" "${pkgdir}${_install_dir}/haze"
     find "${pkgdir}${_install_dir}" -type d -name __pycache__ -prune -exec rm -rf {} +
+    # Caches linters leave in the source tree.
+    find "${pkgdir}${_install_dir}" -type d \( -name '.ruff_cache' -o -name '.mypy_cache' -o -name '.pytest_cache' \) \
+        -prune -exec rm -rf {} +
     install -m644 "${_src}/haze_transparent_logo.png" "${pkgdir}${_install_dir}/" 2>/dev/null || true
 
     # /usr/bin launcher — the shared interpreter, this tree on the path.

@@ -76,6 +76,7 @@ if command -v rsync >/dev/null 2>&1; then
     --exclude='*.AppImage' \
     --exclude='.mypy_cache/' \
     --exclude='.pytest_cache/' \
+    --exclude='.ruff_cache/' \
     "$ROOT"/ "$STAGE"/
 else
   cp -a "$ROOT"/. "$STAGE"/
